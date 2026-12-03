@@ -7,6 +7,10 @@ from app.services import thermal as th
 
 router = APIRouter()
 
+# 落点分袋：直写落「样本」，半烫收口落「半烫样本」。直写成功不得改写半烫袋与在途行。
+DIRECT_SAMPLE_KEY = "样本"
+HALF_SAMPLE_KEY = "半烫样本"
+
 
 class WriteIn(BaseModel):
     payload: str = Field(min_length=1, max_length=64)
@@ -26,6 +30,7 @@ class RulesIn(BaseModel):
     cool_seconds: int | None = None
     write_cost: int | None = None
     frozen: str | None = None
+    half_listen: str | None = None
 
 
 class TierIn(BaseModel):
@@ -38,11 +43,18 @@ class BoardIn(BaseModel):
 
 class InflightIn(BaseModel):
     payload: str = Field(min_length=1, max_length=64)
+    scenario: str = Field(default="", max_length=64)
 
 
 class InflightFinishIn(BaseModel):
     id: int
     success: bool = True
+    # 只用于声明调用方期望的听法；与起半烫时锁定不一致将被拒，禁止收口翻听。
+    listen: str | None = None
+
+
+class HalfListenIn(BaseModel):
+    listen: str
 
 
 @router.get("/探温")
@@ -96,7 +108,10 @@ def do_write(body: WriteIn):
         rules = th.get_rules(conn)
         cost = int(rules["write_cost"]) if rules else 5
         result = "成功"
-        if tier == "停写":
+        if th.inflight_count(conn, bid):
+            # 半烫在途期间直写等收口，不得挤占或改写半烫在途行。优先于档位判据。
+            result = "失败:半烫在途"
+        elif tier == "停写":
             result = "失败:停写档"
         elif tier == "只读":
             result = "失败:只读档拒写"
@@ -110,7 +125,7 @@ def do_write(body: WriteIn):
             conn.execute(
                 "INSERT INTO store_kv(board_id, key, value) VALUES (?,?,?) "
                 "ON CONFLICT(board_id, key) DO UPDATE SET value=excluded.value",
-                (bid, "样本", body.payload),
+                (bid, DIRECT_SAMPLE_KEY, body.payload),
             )
             left = left2
         conn.execute(
@@ -258,13 +273,15 @@ def set_rules(body: RulesIn):
                 raise HTTPException(400, "冻结中拒改阈值")
         fields = []
         vals = []
-        for k in ("up_celsius", "down_celsius", "cool_seconds", "write_cost", "frozen"):
+        for k in ("up_celsius", "down_celsius", "cool_seconds", "write_cost", "frozen", "half_listen"):
             v = getattr(body, k)
             if v is not None:
                 fields.append(f"{k}=?")
                 vals.append(v)
         if not fields:
             raise HTTPException(400, "无改动")
+        if body.half_listen is not None and body.half_listen not in th.HALF_LISTEN_OPTIONS:
+            raise HTTPException(400, "未知半烫听法")
         conn.execute(f"UPDATE rules SET {', '.join(fields)} WHERE id=1", vals)
         bid = th.active_board_id(conn)
         th.add_event(conn, bid, "改温规", ",".join(fields))
@@ -282,6 +299,27 @@ def list_events():
         return {"板芯": bid, "事件": [row_dict(r) for r in rows]}
 
 
+@router.get("/半烫册")
+def list_half_ledger():
+    with db() as conn:
+        bid = th.active_board_id(conn)
+        rows = conn.execute(
+            "SELECT * FROM half_ledger WHERE board_id=? ORDER BY id DESC LIMIT 50", (bid,)
+        ).fetchall()
+        return {"板芯": bid, "听法": th.get_half_listen(conn), "册": [row_dict(r) for r in rows]}
+
+
+@router.post("/半烫/听法")
+def set_half_listen(body: HalfListenIn):
+    with db() as conn:
+        if body.listen not in th.HALF_LISTEN_OPTIONS:
+            raise HTTPException(400, "未知半烫听法")
+        th.set_half_listen(conn, body.listen)
+        bid = th.active_board_id(conn)
+        th.add_event(conn, bid, "半烫听法", body.listen)
+        return {"听法": th.get_half_listen(conn)}
+
+
 @router.get("/半烫")
 def list_inflight():
     with db() as conn:
@@ -289,7 +327,25 @@ def list_inflight():
         rows = conn.execute(
             "SELECT * FROM inflight WHERE board_id=? ORDER BY id DESC", (bid,)
         ).fetchall()
-        return {"板芯": bid, "在途": [row_dict(r) for r in rows]}
+        tier_now = th.get_tier(conn, bid)
+        items = []
+        for r in rows:
+            d = row_dict(r)
+            # 半烫列表贴档位探温：所听口径的档位决定这笔能否落点。
+            listen = d.get("listen") or th.get_half_listen(conn)
+            judged_tier = d["tier_at_start"] if listen == "起档" else tier_now
+            d["所听"] = listen
+            d["所听档"] = judged_tier
+            d["现档"] = tier_now
+            d["所听档拒写"] = not th.is_writeable_tier(judged_tier)
+            items.append(d)
+        return {
+            "板芯": bid,
+            "在途": items,
+            "听法": th.get_half_listen(conn),
+            "现档": tier_now,
+            "最高": th.max_probe_c(conn, bid),
+        }
 
 
 @router.post("/半烫/开始")
@@ -302,11 +358,14 @@ def inflight_start(body: InflightIn):
         ).fetchone()
         if cur:
             raise HTTPException(400, "已有半烫在途")
+        listen = th.get_half_listen(conn)
+        left, _cap = th.get_budget(conn, bid)
         conn.execute(
-            "INSERT INTO inflight(board_id, payload, state, tier_at_start, at) VALUES (?,?,?,?,?)",
-            (bid, body.payload, "在途", tier, now()),
+            "INSERT INTO inflight(board_id, payload, state, tier_at_start, at, listen, "
+            "payload_len, budget_before, scenario) VALUES (?,?,?,?,?,?,?,?,?)",
+            (bid, body.payload, "在途", tier, now(), listen, len(body.payload), left, body.scenario),
         )
-        th.add_event(conn, bid, "半烫开始", body.payload)
+        th.add_event(conn, bid, "半烫开始", f"{body.payload}|起档{tier}|听{listen}")
         th.refresh_verify(conn, bid)
         row = conn.execute(
             "SELECT * FROM inflight WHERE board_id=? AND state='在途'", (bid,)
@@ -323,36 +382,80 @@ def inflight_finish(body: InflightFinishIn):
             raise HTTPException(404, "半烫行不存在")
         if row["state"] != "在途":
             raise HTTPException(400, "非在途")
+        # 听法在起半烫时锁定；收口只许沿同一侧贯到底，翻听即拒。
+        listen = row["listen"] or th.get_half_listen(conn)
+        if body.listen and body.listen != listen:
+            raise HTTPException(400, f"收口听法须沿起档锁定的「{listen}」，禁止翻听")
         tier_now = th.get_tier(conn, bid)
+        tier_start = row["tier_at_start"]
+        judged = tier_start if listen == "起档" else tier_now
         if body.success:
-            # complete under current tier rules via write path semantics
-            left, _ = th.get_budget(conn, bid)
-            rules = th.get_rules(conn)
-            cost = int(rules["write_cost"])
-            if tier_now in ("只读", "停写"):
+            # 判据档位是唯一的：听起档则现档再严也不否决；听现档则严档下必须失败。
+            if not th.is_writeable_tier(judged):
                 state = "失败收口"
-                detail = f"现档{tier_now}"
-            elif left < cost:
-                state = "失败收口"
-                detail = "预算不足"
+                detail = f"所听{listen}档{judged}拒写|现档{tier_now}"
+                landed = ""
+                left_after = th.get_budget(conn, bid)[0]
+                cost = 0
             else:
-                conn.execute(
-                    "UPDATE budget SET points_left=? WHERE board_id=?", (left - cost, bid)
-                )
-                conn.execute(
-                    "INSERT INTO store_kv(board_id, key, value) VALUES (?,?,?) "
-                    "ON CONFLICT(board_id, key) DO UPDATE SET value=excluded.value",
-                    (bid, "样本", row["payload"]),
-                )
-                state = "成功收口"
-                detail = f"起档{row['tier_at_start']}|现档{tier_now}"
+                left, _cap = th.get_budget(conn, bid)
+                rules = th.get_rules(conn)
+                cost = int(rules["write_cost"]) if rules else 5
+                if left < cost:
+                    state = "失败收口"
+                    detail = f"所听{listen}档{judged}本可写但预算不足"
+                    landed = ""
+                    left_after = left
+                    cost = 0
+                else:
+                    left_after = left - cost
+                    conn.execute(
+                        "UPDATE budget SET points_left=? WHERE board_id=?", (left_after, bid)
+                    )
+                    # 半烫落自己的袋，直写袋「样本」原文不动。
+                    conn.execute(
+                        "INSERT INTO store_kv(board_id, key, value) VALUES (?,?,?) "
+                        "ON CONFLICT(board_id, key) DO UPDATE SET value=excluded.value",
+                        (bid, HALF_SAMPLE_KEY, row["payload"]),
+                    )
+                    state = "成功收口"
+                    detail = f"听{listen}|起档{tier_start}|现档{tier_now}->落{judged}"
+                    landed = row["payload"]
         else:
             state = "回退"
-            detail = "主动失败"
-        conn.execute("UPDATE inflight SET state=? WHERE id=?", (state, body.id))
+            detail = f"主动回退|听{listen}"
+            landed = ""
+            cost = 0
+            left_after = th.get_budget(conn, bid)[0]
+        conn.execute(
+            "UPDATE inflight SET state=?, tier_at_settle=?, budget_after=?, landed_sample=?, "
+            "cost=?, detail=? WHERE id=?",
+            (state, tier_now, left_after, landed, cost, detail, body.id),
+        )
+        # 半烫册：起档名、中途档名、收口成败、落点样本四格同窗。
+        conn.execute(
+            "INSERT INTO half_ledger(board_id, inflight_id, scenario, payload, payload_len, listen, "
+            "tier_at_start, tier_mid, tier_at_settle, outcome, landing_sample, budget_before, "
+            "budget_after, cost, detail, at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                bid, body.id, row["scenario"] or "", row["payload"], row["payload_len"] or len(row["payload"]),
+                listen, tier_start, row["tier_mid"] or "", tier_now, state, landed,
+                row["budget_before"], left_after, cost, detail, now(),
+            ),
+        )
         th.add_event(conn, bid, "半烫收口", f"{state}|{detail}")
         th.refresh_verify(conn, bid)
-        return {"状态": state, "说明": detail, "现档": tier_now}
+        return {
+            "状态": state,
+            "说明": detail,
+            "所听": listen,
+            "所听档": judged,
+            "起档": tier_start,
+            "现档": tier_now,
+            "落点": landed,
+            "预算余": left_after,
+            "在途": False,
+        }
 
 
 @router.get("/烫核")
@@ -363,12 +466,43 @@ def get_verify():
         rows = conn.execute(
             "SELECT * FROM verify_proj WHERE board_id=? ORDER BY id", (bid,)
         ).fetchall()
+        ledger = conn.execute(
+            "SELECT * FROM half_ledger WHERE board_id=? ORDER BY id DESC LIMIT 20", (bid,)
+        ).fetchall()
+        inflight = conn.execute(
+            "SELECT * FROM inflight WHERE board_id=? ORDER BY id DESC", (bid,)
+        ).fetchall()
+        rules = th.get_rules(conn)
         return {
             "板芯": bid,
             "投影": [row_dict(r) for r in rows],
             "档位": th.get_tier(conn, bid),
             "最高": th.max_probe_c(conn, bid),
             "预算": th.get_budget(conn, bid),
+            "半烫册": [row_dict(r) for r in ledger],
+            "在途": [row_dict(r) for r in inflight],
+            "听法": th.get_half_listen(conn),
+            "半烫起档格": [
+                {
+                    "在途行号": r["id"],
+                    "载荷长度": r["payload_len"],
+                    "起档名": r["tier_at_start"],
+                    "中途档名": r["tier_mid"],
+                    "收口档名": r["tier_at_settle"],
+                    "落点样本": r["landed_sample"],
+                    "状态": r["state"],
+                    "预算前": r["budget_before"],
+                    "预算后": r["budget_after"],
+                    "扣点": r["cost"],
+                }
+                for r in inflight
+            ],
+            "直写落点": row_dict(
+                conn.execute(
+                    "SELECT * FROM store_kv WHERE board_id=? AND key=?", (bid, DIRECT_SAMPLE_KEY)
+                ).fetchone()
+            ),
+            "温规": row_dict(rules),
         }
 
 

@@ -64,7 +64,8 @@ def init_schema(conn: sqlite3.Connection) -> None:
           down_celsius REAL NOT NULL,
           cool_seconds INTEGER NOT NULL,
           write_cost INTEGER NOT NULL,
-          frozen TEXT NOT NULL DEFAULT '否'
+          frozen TEXT NOT NULL DEFAULT '否',
+          half_listen TEXT NOT NULL DEFAULT '起档'
         );
         CREATE TABLE IF NOT EXISTS write_log (
           id INTEGER PRIMARY KEY,
@@ -89,6 +90,35 @@ def init_schema(conn: sqlite3.Connection) -> None:
           payload TEXT NOT NULL,
           state TEXT NOT NULL,
           tier_at_start TEXT NOT NULL,
+          at TEXT NOT NULL,
+          listen TEXT NOT NULL DEFAULT '起档',
+          payload_len INTEGER NOT NULL DEFAULT 0,
+          tier_mid TEXT NOT NULL DEFAULT '',
+          tier_at_settle TEXT NOT NULL DEFAULT '',
+          budget_before INTEGER,
+          budget_after INTEGER,
+          landed_sample TEXT NOT NULL DEFAULT '',
+          cost INTEGER NOT NULL DEFAULT 0,
+          detail TEXT NOT NULL DEFAULT '',
+          scenario TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS half_ledger (
+          id INTEGER PRIMARY KEY,
+          board_id INTEGER NOT NULL,
+          inflight_id INTEGER NOT NULL,
+          scenario TEXT NOT NULL DEFAULT '',
+          payload TEXT NOT NULL,
+          payload_len INTEGER NOT NULL DEFAULT 0,
+          listen TEXT NOT NULL,
+          tier_at_start TEXT NOT NULL,
+          tier_mid TEXT NOT NULL DEFAULT '',
+          tier_at_settle TEXT NOT NULL DEFAULT '',
+          outcome TEXT NOT NULL,
+          landing_sample TEXT NOT NULL DEFAULT '',
+          budget_before INTEGER,
+          budget_after INTEGER,
+          cost INTEGER NOT NULL DEFAULT 0,
+          detail TEXT NOT NULL DEFAULT '',
           at TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS events (
@@ -113,3 +143,30 @@ def init_schema(conn: sqlite3.Connection) -> None:
         );
         '''
     )
+    # 旧库原地补列：半烫收口需要起档名、中途档名、收口档名、落点原文与预算拓印。
+    _ensure_columns(conn)
+
+
+def _ensure_columns(conn: sqlite3.Connection) -> None:
+    additions = {
+        "rules": [
+            ("half_listen", "TEXT NOT NULL DEFAULT '起档'"),
+        ],
+        "inflight": [
+            ("listen", "TEXT NOT NULL DEFAULT '起档'"),
+            ("payload_len", "INTEGER NOT NULL DEFAULT 0"),
+            ("tier_mid", "TEXT NOT NULL DEFAULT ''"),
+            ("tier_at_settle", "TEXT NOT NULL DEFAULT ''"),
+            ("budget_before", "INTEGER"),
+            ("budget_after", "INTEGER"),
+            ("landed_sample", "TEXT NOT NULL DEFAULT ''"),
+            ("cost", "INTEGER NOT NULL DEFAULT 0"),
+            ("detail", "TEXT NOT NULL DEFAULT ''"),
+            ("scenario", "TEXT NOT NULL DEFAULT ''"),
+        ],
+    }
+    for table, cols in additions.items():
+        existing = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        for name, decl in cols:
+            if name not in existing:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")

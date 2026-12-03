@@ -36,8 +36,8 @@ def seed_if_empty() -> None:
             "INSERT INTO cool_state(board_id, remain_sec, forced, fan) VALUES (2, 0, '否', '怠速')"
         )
         conn.execute(
-            "INSERT INTO rules(id, up_celsius, down_celsius, cool_seconds, write_cost, frozen) "
-            "VALUES (1, 70.0, 45.0, 20, 5, '否')"
+            "INSERT INTO rules(id, up_celsius, down_celsius, cool_seconds, write_cost, frozen, half_listen) "
+            "VALUES (1, 70.0, 45.0, 20, 5, '否', '起档')"
         )
         conn.execute(
             "INSERT INTO events(board_id, kind, detail, at) VALUES (1, '种子', '主芯降频待命', ?)",
@@ -45,6 +45,9 @@ def seed_if_empty() -> None:
         )
         conn.execute(
             "INSERT INTO store_kv(board_id, key, value) VALUES (1, '样本', '甲')"
+        )
+        conn.execute(
+            "INSERT INTO store_kv(board_id, key, value) VALUES (1, '半烫样本', '')"
         )
         refresh_verify(conn, 1)
         refresh_verify(conn, 2)

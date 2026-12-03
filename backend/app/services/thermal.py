@@ -2,6 +2,12 @@ from __future__ import annotations
 import sqlite3
 from app.services.common import TIERS, now
 
+# 半烫收口听法：只许「听起档」或「听现档」其一，且起半烫时锁定，收口不得翻听。
+HALF_LISTEN_OPTIONS = ("起档", "现档")
+
+# 半烫列表/烫核里的档位标注：贴档位探温，档位取自所听口径。
+# 起档口径下现档只做旁证；现档口径下现档即判据。
+
 
 def active_board_id(conn: sqlite3.Connection) -> int:
     row = conn.execute("SELECT id FROM boards WHERE active='是' LIMIT 1").fetchone()
@@ -48,6 +54,8 @@ def set_tier(conn: sqlite3.Connection, board_id: int, tier: str, detail: str) ->
         (board_id, tier, now()),
     )
     add_event(conn, board_id, "改档", f"{tier}|{detail}")
+    # 半烫在途期间任何改档都记入「中途档名」，升档不得被温规改阈冒充。
+    note_mid_tier(conn, board_id)
 
 
 def refresh_verify(conn: sqlite3.Connection, board_id: int) -> None:
@@ -82,3 +90,47 @@ def maybe_auto_tier(conn: sqlite3.Connection, board_id: int) -> None:
         cool = conn.execute("SELECT remain_sec FROM cool_state WHERE board_id=?", (board_id,)).fetchone()
         if cool and int(cool["remain_sec"]) <= 0:
             set_tier(conn, board_id, "全速", f"冷却后{c:.1f}")
+
+
+def get_half_listen(conn: sqlite3.Connection) -> str:
+    rules = get_rules(conn)
+    val = rules["half_listen"] if rules else "起档"
+    return val if val in HALF_LISTEN_OPTIONS else "起档"
+
+
+def set_half_listen(conn: sqlite3.Connection, listen: str) -> None:
+    if listen not in HALF_LISTEN_OPTIONS:
+        raise ValueError("未知半烫听法")
+    conn.execute("UPDATE rules SET half_listen=? WHERE id=1", (listen,))
+
+
+def tier_rank(tier: str) -> int:
+    try:
+        return TIERS.index(tier)
+    except ValueError:
+        return -1
+
+
+def is_writeable_tier(tier: str) -> bool:
+    """许写口径：只读、停写都拒写；全速、降频可写。"""
+    return tier in ("全速", "降频")
+
+
+def note_mid_tier(conn: sqlite3.Connection, board_id: int) -> None:
+    """记下半烫在途期间的最高现档，作为「中途档名」旁证。"""
+    tier = get_tier(conn, board_id)
+    rows = conn.execute(
+        "SELECT id, tier_mid FROM inflight WHERE board_id=? AND state='在途'", (board_id,)
+    ).fetchall()
+    for row in rows:
+        prev = row["tier_mid"] or ""
+        if prev and tier_rank(prev) >= tier_rank(tier):
+            continue
+        conn.execute("UPDATE inflight SET tier_mid=? WHERE id=?", (tier, row["id"]))
+
+
+def inflight_count(conn: sqlite3.Connection, board_id: int) -> int:
+    row = conn.execute(
+        "SELECT COUNT(*) AS c FROM inflight WHERE board_id=? AND state='在途'", (board_id,)
+    ).fetchone()
+    return int(row["c"])
